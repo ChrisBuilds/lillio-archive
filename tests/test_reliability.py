@@ -74,7 +74,10 @@ def test_incremental_pagination_only_uses_valid_archive_files(tmp_path) -> None:
     valid = config.download_dir / "valid.jpg"
     corrupt = config.download_dir / "corrupt.jpg"
     valid.parent.mkdir(parents=True)
+    from lillio_archive.metadata import write_sidecar
+
     valid.write_bytes(b"valid")
+    write_sidecar(valid, {"activity_id": "1"})
     corrupt.write_bytes(b"changed")
     import hashlib
 
@@ -98,7 +101,11 @@ def test_incremental_pagination_only_uses_valid_archive_files(tmp_path) -> None:
                 )
             )
 
-    assert valid_archive_source_keys(config) == {"1:image"}
+    # Any known gap disables early stopping even on a fully valid first page.
+    assert valid_archive_source_keys(config) == set()
+    corrupt.write_bytes(b"original")
+    write_sidecar(corrupt, {"activity_id": "2"})
+    assert valid_archive_source_keys(config) == {"1:image", "2:image"}
 
 
 class FakeResponse:

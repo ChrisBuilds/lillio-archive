@@ -14,6 +14,7 @@ class Config:
     export_dir: Path = Path("exports/media")
     browser_mode: str = "auto"
     max_expand_actions: int = 500
+    photos_album: str = ""
     retry_count: int = 3
     retry_delay: float = 1.0
 

@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .logging_config import get_logger
+from .logging_config import get_logger, redact
 
 logger = get_logger(__name__)
 
@@ -32,8 +32,20 @@ class MediaRecord:
 
 
 class Manifest:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, snapshot: bool = False) -> None:
         logger.debug("Opening manifest database: %s", path)
+        if snapshot:
+            self.path = path
+            self.connection = sqlite3.connect(":memory:")
+            self.connection.row_factory = sqlite3.Row
+            if path.exists():
+                source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    source.backup(self.connection)
+                finally:
+                    source.close()
+            self._migrate()
+            return
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.parent.chmod(0o700)
         self.path = path
@@ -105,6 +117,16 @@ class Manifest:
             )
             """
         )
+        for schema in (
+            "pending(source_key TEXT PRIMARY KEY)",
+            "state(name TEXT PRIMARY KEY,value TEXT)",
+            "aliases(source_key TEXT PRIMARY KEY,sha256 TEXT, fingerprint TEXT)",
+            "batches(root TEXT,batch TEXT,state TEXT,PRIMARY KEY(root,batch))",
+            "imports(root TEXT,batch TEXT,album TEXT,state TEXT,imported INTEGER,"
+            "PRIMARY KEY(root,batch,album))",
+            "validation(source_key TEXT PRIMARY KEY,stamp TEXT,sha256 TEXT)",
+        ):
+            self.connection.execute("CREATE TABLE IF NOT EXISTS " + schema)
         legacy_table = self.connection.execute(
             """
             SELECT 1 FROM sqlite_master
@@ -127,6 +149,22 @@ class Manifest:
         )
         self.connection.commit()
 
+    def state(self, name: str) -> str | None:
+        row = self.connection.execute(
+            "SELECT value FROM state WHERE name=?", (name,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_state(self, name: str, value: str | None) -> None:
+        self.connection.execute(
+            "INSERT OR REPLACE INTO state VALUES (?,?)", (name, value)
+        )
+
+    def pending(self) -> set[str]:
+        return {
+            row[0] for row in self.connection.execute("SELECT source_key FROM pending")
+        }
+
     def get(self, source_key: str) -> sqlite3.Row | None:
         return self.connection.execute(
             "SELECT * FROM media WHERE source_key = ?", (source_key,)
@@ -147,7 +185,9 @@ class Manifest:
         )
 
     def add(self, record: MediaRecord) -> None:
-        values = record.__dict__
+        values = vars(record).copy()
+        if values["failure_details"]:
+            values["failure_details"] = redact(values["failure_details"])
         columns = ", ".join(values)
         placeholders = ", ".join("?" for _ in values)
         updates = ", ".join(
@@ -165,6 +205,8 @@ class Manifest:
     def update(self, source_key: str, **values: Any) -> None:
         if not values:
             return
+        if values.get("failure_details"):
+            values["failure_details"] = redact(values["failure_details"])
         assignments = ", ".join(f"{name} = ?" for name in values)
         self.connection.execute(
             f"UPDATE media SET {assignments} WHERE source_key = ?",
@@ -196,6 +238,7 @@ class Manifest:
         sha256: str,
         filename: str,
         batch: str,
+        commit: bool = True,
     ) -> None:
         self.connection.execute(
             """
@@ -216,7 +259,9 @@ class Manifest:
                 datetime.now(UTC).isoformat(),
             ),
         )
-        self.connection.commit()
+
+        if commit:
+            self.connection.commit()
 
     def record_run(
         self,

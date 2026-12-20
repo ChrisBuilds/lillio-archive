@@ -8,6 +8,7 @@ from pathlib import Path
 from .config import Config
 from .logging_config import get_logger
 from .metadata import embed_jpeg_metadata
+from .storage import write_text
 
 logger = get_logger(__name__)
 
@@ -62,14 +63,15 @@ def repair_future_archive_dates(config: Config, *, today: date | None = None) ->
                 old_sidecar.replace(new_sidecar)
                 metadata = json.loads(new_sidecar.read_text())
                 metadata["activity_date"] = new_date
-                new_sidecar.write_text(
+                write_text(
+                    new_sidecar,
                     json.dumps(
                         metadata,
                         indent=2,
                         ensure_ascii=True,
                         sort_keys=True,
                     )
-                    + "\n"
+                    + "\n",
                 )
                 new_sidecar.chmod(0o600)
 

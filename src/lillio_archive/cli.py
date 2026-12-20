@@ -3,7 +3,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TypeVar
 
@@ -19,8 +19,10 @@ from .config import Config, load_config
 from .downloader import download_discovered, valid_archive_source_keys
 from .logging_config import configure_logging
 from .manifest import Manifest
+from .photos import import_photos
 from .repair import repair_future_archive_dates
 from .results import RunResult
+from .storage import archive_lock
 
 T = TypeVar("T")
 
@@ -46,9 +48,13 @@ def parser() -> argparse.ArgumentParser:
             "export",
             "report",
             "repair-dates",
+            "import-photos",
         ),
     )
     result.add_argument("--config", type=Path, default=Path("lillio-archive.toml"))
+    result.add_argument("--photos-album")
+    result.add_argument("--batch", type=Path)
+    result.add_argument("--retry-import", action="store_true")
     result.add_argument("--base-url")
     result.add_argument("--profile-dir", type=Path)
     result.add_argument("--download-dir", type=Path)
@@ -130,6 +136,13 @@ def _record_result(config: Config, result: RunResult) -> None:
 
 
 def run(args: argparse.Namespace, config: Config) -> int:
+    if args.dry_run and args.command != "download":
+        raise ValueError("--dry-run is only valid for download")
+    with archive_lock(config.download_dir):
+        return _run_locked(args, config)
+
+
+def _run_locked(args: argparse.Namespace, config: Config) -> int:
     logger = logging.getLogger("lillio_archive.cli")
     logger.info("Starting command: %s", args.command)
     result: RunResult | None = None
@@ -138,7 +151,9 @@ def run(args: argparse.Namespace, config: Config) -> int:
         repaired = repair_future_archive_dates(config)
         result = RunResult(command="repair-dates")
         result.add(source_key="archive", status="repaired", message=str(repaired))
-    if args.command == "verify":
+    if args.command == "import-photos":
+        result = import_photos(config, args.batch, retry=args.retry_import)
+    elif args.command == "verify":
         result = verify_archive(config)
     elif args.command == "report":
         result = archive_report(config)
@@ -162,9 +177,18 @@ def run(args: argparse.Namespace, config: Config) -> int:
 
         result = _with_browser(config, inspect)
     elif args.command == "download":
+        started = datetime.now(UTC).isoformat()
         archived_source_keys = (
-            None if args.full_scan else valid_archive_source_keys(config)
+            None
+            if args.full_scan or args.since or args.until
+            else valid_archive_source_keys(config, dry_run=args.dry_run)
         )
+        if not args.dry_run:
+            with Manifest(config.manifest_path) as manifest:
+                if manifest.state("scan"):
+                    manifest.set_state("recovering", started)
+                manifest.set_state("scan", started)
+                manifest.connection.commit()
         result = _with_browser(
             config,
             lambda browser: download_discovered(
@@ -175,23 +199,31 @@ def run(args: argparse.Namespace, config: Config) -> int:
                 new_only=args.new,
                 dry_run=args.dry_run,
                 full_scan=args.full_scan,
+                started_at=started,
             ),
             archived_source_keys=archived_source_keys,
         )
     elif args.command == "reconcile":
-        result = _with_browser(
-            config,
-            lambda browser: reconcile_archive(
-                config, browser.discover_media(), apply=args.apply
-            ),
-        )
+
+        def reconcile(browser: LillioBrowser) -> RunResult:
+            if browser.truncated:
+                raise RuntimeError("Incomplete feed. Increase --max-expand-actions.")
+            return reconcile_archive(config, browser.discover_media(), apply=args.apply)
+
+        result = _with_browser(config, reconcile)
 
     assert isinstance(result, RunResult)
     json_path, csv_path = result.write(config.report_dir)
-    if args.command != "download":
+    if args.command != "download" and (args.command != "reconcile" or args.apply):
         _record_result(config, result)
     logger.info("Reports: %s and %s", json_path, csv_path)
     logger.info("Summary: %s", result.counts)
+    if args.command == "download":
+        logger.info("Transferred %d bytes", result.transferred_bytes)
+    if args.command == "import-photos":
+        for item in result.items:
+            if item.message:
+                logger.info("%s", item.message)
     return 1 if result.failed else 0
 
 
@@ -202,6 +234,7 @@ def main() -> None:
         path=args.config,
         overrides={
             "base_url": args.base_url,
+            "photos_album": args.photos_album,
             "profile_dir": args.profile_dir,
             "download_dir": args.download_dir,
             "artifact_dir": args.artifact_dir,

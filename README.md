@@ -95,9 +95,26 @@ timestamps, and media type. JPEG metadata is updated without recompressing the
 image. Videos are remuxed with `ffmpeg -codec copy` to add title, description,
 and creation time without re-encoding.
 
-Subsequent downloads verify existing sizes and hashes. Pagination stops after a
-complete loaded page is already archived. Use `--full-scan` to load all older
-pages.
+Routine downloads reuse a previous SHA-256 check while the file's device,
+inode, size, modification time and change time match. A missing or changed file
+invalidates this shortcut. The `verify` command always reads and hashes every
+archived file. Export also checks sidecars and embedded metadata.
+
+A normal run stops at a fully archived page. An interrupted scan, a pending
+download or a known file gap disables early stopping. Rerun `download` without
+filters to recover. Pending items absent from the feed remain in the report.
+Use `--full-scan` to check older history, including possible gaps from versions
+that did not record pending work. Raise `--max-expand-actions` if pagination
+reaches its limit. Date filters search the full feed. The optional `--new`
+cutoff uses the start of the last successful unrestricted discovery. Filtered
+runs never advance it.
+
+The CLI takes an exclusive lock on the archive directory. Schema upgrades add
+recovery tables on first use. Download dry runs and reconciliation audits use
+an in-memory manifest snapshot. They still create diagnostic reports.
+Download reports distinguish transferred response bytes from stored file sizes.
+A missing sidecar is rebuilt from the manifest if its media hash matches.
+Malformed or mismatched sidecars are retained for manual inspection.
 
 ```bash
 uv run lillio-archive download --since 2025-01-01
@@ -120,7 +137,8 @@ uv run lillio-archive repair-dates
 - `verify` checks the database, media, sizes, hashes, sidecars, embedded
   metadata, and orphan files.
 - `reconcile` audits the local archive against authoritative Lillio metadata.
-  Add `--apply` to update local metadata and filenames.
+  Add `--apply` to update local metadata and filenames. If interrupted, rerun
+  the authorized apply command to recover the staged change before downloading.
 - `report` writes JSON and CSV archive summaries.
 - `repair-dates` preserves compatibility with archives created before
   authoritative year handling was added.
@@ -128,8 +146,10 @@ uv run lillio-archive repair-dates
 ## Generic Export
 
 `export` creates timestamped, media-only batches under `exports/media/`.
-Only new or changed media is included. The relative `latest` symlink always
-points to the newest batch.
+Only new or changed media is included. The relative `latest` symlink switches to a complete
+batch before the export ledger commits. Rerun `export` after a failed transfer
+or publication. Uncommitted items are eligible again. Interrupted directories
+are retained for inspection. Import only a successfully reported batch.
 
 ```bash
 uv run lillio-archive export
@@ -149,8 +169,25 @@ Each batch has a detailed `media-export-*.csv` report under
 
 The output is ordinary filesystem media suitable for manual import into Apple
 Photos, Google Photos, Immich, PhotoPrism, Synology Photos, or another archive.
-For Apple Photos, import `exports/media/latest` and add the imported items to
-the desired album. Lillio Archive does not automate any photo application.
+For Apple Photos, use manual import or the optional macOS command below.
+
+### Apple Photos on macOS
+
+Configure `photos-album` under `[lillio-archive]` in the ignored local TOML file,
+or set `LILLIO_ARCHIVE_PHOTOS_ALBUM`. Use the exact directory reported by a
+successful export. For example, replace the sample timestamp here.
+
+```bash
+uv run lillio-archive import-photos --batch exports/media/20260101-120000-000000Z
+```
+
+This explicitly invokes Photos, creates the configured album if needed and
+keeps duplicate checking enabled. The import ledger tracks each directory
+and album separately. A completed import is skipped on subsequent calls.
+A partial count or interrupted import requires checking Photos before using
+`--retry-import`. The count is what Photos returned for that attempt. Skipped
+duplicates may cause a partial count. Older manual imports have no ledger
+entry. Export and download never start Photos automatically.
 
 ## Configuration
 

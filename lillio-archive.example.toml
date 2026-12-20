@@ -1,4 +1,5 @@
 [lillio-archive]
+# photos-album = "Example Album"
 base-url = "https://app.lillio.com/"
 browser-mode = "auto"
 profile-dir = ".lillio-profile"

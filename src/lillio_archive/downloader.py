@@ -29,9 +29,9 @@ from .browser import LillioBrowser, MediaCandidate
 from .config import Config
 from .logging_config import get_logger
 from .manifest import Manifest, MediaRecord
-from .metadata import embed_jpeg_metadata, write_sidecar
+from .metadata import embed_jpeg_metadata, restore_sidecar, sidecar_error, write_sidecar
 from .results import RunResult
-from .video_metadata import embed_video_metadata
+from .video_metadata import embed_video_metadata, probe_video
 
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 TITLE_SEPARATOR = re.compile(r"[-_.\s]+")
@@ -119,11 +119,60 @@ def existing_file_valid(row: ManifestRow) -> bool:
     )
 
 
-def valid_archive_source_keys(config: Config) -> set[str]:
+def validated_file(
+    manifest: Manifest, row: sqlite3.Row, *, force: bool = False
+) -> bool:
+    path = Path(row["filename"])
+    try:
+        stat = path.stat()
+        if stat.st_size != row["size_bytes"] or not path.is_file():
+            return False
+        stamp = str(
+            (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        )
+        params = (row["source_key"], stamp, row["sha256"])
+        db = manifest.connection
+        if (
+            not force
+            and db.execute(
+                "SELECT 1 FROM validation WHERE source_key=? AND stamp=? AND sha256=?",
+                params,
+            ).fetchone()
+        ):
+            return True
+        if not existing_file_valid(row):
+            return False
+        db.execute("INSERT OR REPLACE INTO validation VALUES (?,?,?)", params)
+        return True
+    except OSError:
+        return False
+
+
+def valid_archive_source_keys(config: Config, *, dry_run: bool = False) -> set[str]:
     if not config.manifest_path.exists():
         return set()
-    with Manifest(config.manifest_path) as manifest:
-        keys = {row["source_key"] for row in manifest.all() if existing_file_valid(row)}
+    with Manifest(config.manifest_path, snapshot=dry_run) as manifest:
+        if manifest.state("move"):
+            raise RuntimeError(
+                "Interrupted reconciliation. Resume reconcile --apply first."
+            )
+        if manifest.state("scan") or manifest.pending():
+            return set()
+        keys = set()
+        for row in manifest.all():
+            if not validated_file(manifest, row) or sidecar_error(
+                Path(row["filename"]), row["source_key"]
+            ):
+                manifest.connection.commit()
+                return set()
+            keys.add(row["source_key"])
+        manifest.connection.commit()
+        keys.update(
+            r[0]
+            for r in manifest.connection.execute(
+                "SELECT aliases.source_key FROM aliases JOIN media USING(sha256)"
+            )
+        )
     logger.info(
         "Validated %d archived media item(s) for incremental pagination",
         len(keys),
@@ -187,13 +236,22 @@ def candidate_in_range(
         return False
     if created_after:
         if not candidate.created_at:
-            return False
+            return True
         created = datetime.fromisoformat(candidate.created_at)
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
-        if created <= created_after:
+        if created < created_after:
             return False
     return True
+
+
+def _dispose(response: ResponseLike) -> None:
+    dispose = getattr(response, "dispose", None)
+    if dispose:
+        try:
+            dispose()
+        except PlaywrightError:
+            logger.warning("Unable to release media response")
 
 
 def request_with_retry(
@@ -210,9 +268,11 @@ def request_with_retry(
             if response.url.endswith("/login") or "text/html" in response.headers.get(
                 "content-type", ""
             ):
+                _dispose(response)
                 raise RuntimeError("Lillio session expired during media download")
             if response.ok:
                 return response
+            _dispose(response)
             if response.status not in TRANSIENT_STATUSES and response.status < 500:
                 raise RuntimeError(f"Media request failed with HTTP {response.status}")
             last_error = RuntimeError(
@@ -240,15 +300,21 @@ def _write_media(
     response: ResponseLike,
     candidate: MediaCandidate,
     config: Config,
+    result: RunResult,
 ) -> tuple[Path, int, str]:
     body = response.body()
+    result.transferred_bytes += len(body)
     if not body:
         raise RuntimeError("Downloaded media response was empty")
     content_type = response.headers.get("content-type", "")
-    if not content_type.startswith(("image/", "video/")):
+    if not content_type.startswith(candidate.media_type + "/"):
         raise RuntimeError(f"Unexpected media content type: {content_type!r}")
     raw_digest = hashlib.sha256(body).hexdigest()
     fallback = response_filename(response, candidate.source_url, raw_digest)
+    if Path(fallback).suffix.lower() in {".image", ".video", ""}:
+        suffix = mimetypes.guess_extension(content_type.split(";")[0])
+        if suffix:
+            fallback = str(Path(fallback).with_suffix(suffix))
     filename = title_filename(
         title=candidate.title,
         activity_date=candidate.activity_date,
@@ -260,22 +326,40 @@ def _write_media(
     destination.chmod(0o700)
     path = destination / filename
     temporary = destination / f".{Path(filename).stem}.part{Path(filename).suffix}"
-    temporary.write_bytes(body)
-    temporary.chmod(0o600)
-    embedded = embed_jpeg_metadata(
-        temporary,
-        title=candidate.title,
-        description=candidate.description,
-        activity_date=candidate.activity_date,
-    )
-    if candidate.media_type == "video":
-        embedded = embed_video_metadata(
+    if temporary.is_symlink():
+        raise ValueError("Unexpected temporary symlink")
+    try:
+        temporary.write_bytes(body)
+        temporary.chmod(0o600)
+        embedded = embed_jpeg_metadata(
             temporary,
             title=candidate.title,
             description=candidate.description,
             activity_date=candidate.activity_date,
         )
-    os.replace(temporary, path)
+        if candidate.media_type == "video":
+            embedded = embed_video_metadata(
+                temporary,
+                title=candidate.title,
+                description=candidate.description,
+                activity_date=candidate.activity_date,
+            )
+
+            tags = probe_video(temporary)
+            if tags is None or (
+                candidate.activity_date
+                and not str(tags.get("creation_time", "")).startswith(
+                    candidate.activity_date
+                )
+            ):
+                raise ValueError("Invalid video or missing creation metadata")
+        elif content_type.split(";")[0] == "image/jpeg" and (
+            not embedded or not body.endswith(b"\xff\xd9")
+        ):
+            raise ValueError("Invalid JPEG or missing metadata")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     sidecar = write_sidecar(
         path,
         {
@@ -307,6 +391,7 @@ def download_discovered(
     new_only: bool = False,
     dry_run: bool = False,
     full_scan: bool = False,
+    started_at: str | None = None,
 ) -> RunResult:
     result = RunResult(
         command="download",
@@ -318,22 +403,36 @@ def download_discovered(
             "full_scan": full_scan,
         },
     )
-    with Manifest(config.manifest_path) as manifest:
+    with Manifest(config.manifest_path, snapshot=dry_run) as manifest:
+        if manifest.state("move"):
+            raise RuntimeError(
+                "Interrupted reconciliation. Resume reconcile --apply first."
+            )
+        if started_at:
+            result.started_at = started_at
+        db = manifest.connection
+        outstanding = manifest.pending()
         created_after = None
-        if new_only:
-            previous = manifest.latest_successful_run()
+        if new_only and not outstanding and not manifest.state("recovering"):
+            previous = manifest.state("watermark")
             if previous:
                 created_after = datetime.fromisoformat(previous)
         candidates = [
             item
             for item in browser.discover_media()
-            if candidate_in_range(
+            if (item.source_key in outstanding and not since and not until)
+            or candidate_in_range(
                 item,
                 since=since,
                 until=until,
                 created_after=created_after,
             )
         ]
+        db.executemany(
+            "INSERT OR IGNORE INTO pending VALUES (?)",
+            [(c.source_key,) for c in candidates],
+        )
+        db.commit()
         progress = download_progress(disable=not sys.stdout.isatty())
         with progress:
             task = progress.add_task(
@@ -343,7 +442,46 @@ def download_discovered(
             )
             for candidate in candidates:
                 row = manifest.get(candidate.source_key)
-                if row and existing_file_valid(row):
+                if not row:
+                    alias = db.execute(
+                        "SELECT media.* FROM aliases JOIN media USING(sha256) "
+                        "WHERE aliases.source_key=? AND aliases.fingerprint=?",
+                        (candidate.source_key, candidate.metadata_fingerprint),
+                    ).fetchone()
+                    if alias and validated_file(manifest, alias):
+                        result.add(
+                            source_key=candidate.source_key,
+                            status="skipped",
+                            filename=alias["filename"],
+                            bytes=alias["size_bytes"],
+                        )
+                        progress.advance(task)
+                        continue
+                if row and validated_file(manifest, row, force=full_scan):
+                    path = Path(row["filename"])
+                    problem = sidecar_error(path, candidate.source_key)
+                    if problem:
+                        try:
+                            if problem != "sidecar missing":
+                                raise ValueError(
+                                    problem + "; manual inspection required"
+                                )
+                            if not dry_run:
+                                restore_sidecar(row)
+                            result.add(
+                                source_key=candidate.source_key,
+                                status="planned" if dry_run else "repaired",
+                                filename=str(path),
+                                message="restore missing sidecar",
+                            )
+                        except Exception as error:
+                            result.add(
+                                source_key=candidate.source_key,
+                                status="failed",
+                                message=str(error),
+                            )
+                        progress.advance(task)
+                        continue
                     result.add(
                         source_key=candidate.source_key,
                         status="skipped",
@@ -353,7 +491,6 @@ def download_discovered(
                     manifest.update(
                         candidate.source_key,
                         last_seen_at=datetime.now(UTC).isoformat(),
-                        failure_details=None,
                     )
                     progress.advance(task)
                     continue
@@ -374,12 +511,15 @@ def download_discovered(
                         candidate,
                         config,
                     )
-                    path, size, digest = _write_media(response, candidate, config)
+                    try:
+                        path, size, digest = _write_media(
+                            response, candidate, config, result
+                        )
+                    finally:
+                        _dispose(response)
                     progress.update(
                         task,
-                        downloaded_bytes=(
-                            progress.tasks[task].fields["downloaded_bytes"] + size
-                        ),
+                        downloaded_bytes=(result.transferred_bytes),
                     )
                     if manifest.contains_hash(digest) and not row:
                         result.add(
@@ -388,6 +528,15 @@ def download_discovered(
                             filename=str(path),
                             bytes=size,
                         )
+                        db.execute(
+                            "INSERT OR REPLACE INTO aliases VALUES (?,?,?)",
+                            (
+                                candidate.source_key,
+                                digest,
+                                candidate.metadata_fingerprint,
+                            ),
+                        )
+                        db.commit()
                         path.unlink(missing_ok=True)
                         path.with_name(f"{path.name}.json").unlink(missing_ok=True)
                     else:
@@ -408,7 +557,7 @@ def download_discovered(
                                 updated_at=candidate.updated_at,
                                 metadata_fingerprint=candidate.metadata_fingerprint,
                                 last_seen_at=datetime.now(UTC).isoformat(),
-                                verification_state="verified",
+                                verification_state="unverified",
                             )
                         )
                         result.add(
@@ -432,6 +581,31 @@ def download_discovered(
                     )
                 progress.advance(task)
 
+        if getattr(browser, "truncated", False):
+            result.add(
+                source_key="pagination",
+                status="failed",
+                message="Pagination limit reached; older media may remain",
+            )
+        db.executemany(
+            "DELETE FROM pending WHERE source_key=?",
+            [
+                (item.source_key,)
+                for item in result.items
+                if item.status in {"downloaded", "repaired", "duplicate", "skipped"}
+            ],
+        )
+        if not since and not until:
+            for key in manifest.pending() - {c.source_key for c in candidates}:
+                result.add(
+                    source_key=key,
+                    status="failed",
+                    message="Pending item absent from feed",
+                )
+            if not result.failed:
+                manifest.set_state("scan", None)
+                manifest.set_state("recovering", None)
+                manifest.set_state("watermark", result.started_at)
         result.finish()
         if not dry_run:
             manifest.record_run(
@@ -440,7 +614,7 @@ def download_discovered(
                 finished_at=result.finished_at or result.started_at,
                 filters_json=json.dumps(result.filters),
                 totals_json=json.dumps(result.counts),
-                bytes_count=sum(item.bytes for item in result.items),
+                bytes_count=result.transferred_bytes,
                 status="failed" if result.failed else "success",
             )
     return result

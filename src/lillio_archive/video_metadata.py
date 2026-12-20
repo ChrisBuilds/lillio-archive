@@ -68,7 +68,9 @@ def probe_video(path: Path) -> dict | None:
         "-v",
         "error",
         "-show_entries",
-        "format_tags=title,description,comment,creation_time",
+        "stream=codec_type,width,height:format_tags=title,description,comment,creation_time",
+        "-select_streams",
+        "v:0",
         "-of",
         "json",
         str(path),
@@ -77,6 +79,11 @@ def probe_video(path: Path) -> dict | None:
         import json
 
         result = subprocess.run(command, check=True, capture_output=True, text=True)
-        return json.loads(result.stdout).get("format", {}).get("tags", {})
+        payload = json.loads(result.stdout)
+        if not any(
+            s.get("width") and s.get("height") for s in payload.get("streams", [])
+        ):
+            return None
+        return payload.get("format", {}).get("tags", {})
     except (OSError, subprocess.CalledProcessError, ValueError):
         return None

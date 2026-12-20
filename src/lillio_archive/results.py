@@ -5,6 +5,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .logging_config import redact, sanitize
+from .storage import atomic_text, write_text
+
 
 @dataclass
 class ItemResult:
@@ -23,7 +26,11 @@ class RunResult:
     filters: dict[str, Any] = field(default_factory=dict)
     items: list[ItemResult] = field(default_factory=list)
 
+    transferred_bytes: int = 0
+
     def add(self, **values: Any) -> None:
+        if values.get("message"):
+            values["message"] = redact(values["message"])
         self.items.append(ItemResult(**values))
 
     @property
@@ -47,10 +54,10 @@ class RunResult:
         stem = f"{stamp}-{self.command}"
         json_path = directory / f"{stem}.json"
         csv_path = directory / f"{stem}.csv"
-        payload = asdict(self)
+        payload = sanitize(asdict(self))
         payload["counts"] = self.counts
-        json_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        write_text(json_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        with atomic_text(csv_path) as stream:
             writer = csv.DictWriter(
                 stream,
                 fieldnames=[
@@ -62,7 +69,7 @@ class RunResult:
                 ],
             )
             writer.writeheader()
-            writer.writerows(asdict(item) for item in self.items)
+            writer.writerows(payload["items"])
         json_path.chmod(0o600)
         csv_path.chmod(0o600)
         return json_path, csv_path

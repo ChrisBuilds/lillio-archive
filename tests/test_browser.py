@@ -97,3 +97,66 @@ def test_record_journal_payload_maps_activity_ids_to_explicit_dates() -> None:
     assert count == 2
     assert authoritative_activity_date(browser._activities["100101"]) == "2025-12-23"
     assert authoritative_activity_date(browser._activities["100102"]) == "2025-06-23"
+
+
+def test_headless_root_login_requests_visible_fallback() -> None:
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    browser = LillioBrowser(Config(browser_mode="headless"))
+    page = MagicMock()
+    page.url = "https://example.test/"
+    page.title.return_value = "Lillio - Log In"
+    browser.page = page
+    with pytest.raises(RuntimeError, match="^authentication_required$"):
+        browser.wait_for_authenticated_feed()
+
+
+def test_password_form_detected_without_login_url_or_title() -> None:
+    from unittest.mock import MagicMock
+
+    browser = LillioBrowser(Config())
+    page = MagicMock()
+    page.url = "https://example.test/"
+    page.title.return_value = "Welcome"
+    page.locator.return_value.first.is_visible.return_value = True
+    browser.page = page
+    assert browser._is_login_page()
+    page.locator.return_value.first.is_visible.return_value = False
+    assert not browser._is_login_page()
+    page.url = "https://example.test/login"
+    assert browser._is_login_page()
+
+
+def test_visible_login_waits_for_feed_without_stdin() -> None:
+    from unittest.mock import MagicMock
+
+    browser = LillioBrowser(Config(browser_mode="visible"))
+    page = MagicMock()
+    page.url = "https://example.test/"
+    page.title.return_value = "Lillio - Log In"
+    page.get_by_role.return_value.count.return_value = 0
+    page.locator.return_value.count.side_effect = [0, 1, 1]
+    browser.page = page
+    browser.wait_for_authenticated_feed()
+    page.wait_for_timeout.assert_called_once_with(500)
+    page.locator.return_value.first.wait_for.assert_called_once()
+
+
+def test_visible_sign_in_timeout_is_bounded() -> None:
+    from unittest.mock import MagicMock, patch
+
+    import pytest
+
+    browser = LillioBrowser(Config(browser_mode="visible"))
+    page = MagicMock()
+    page.url = "https://example.test/login"
+    page.get_by_role.return_value.count.return_value = 0
+    page.locator.return_value.count.return_value = 0
+    browser.page = page
+    with (
+        patch("lillio_archive.browser.time.monotonic", side_effect=[0, 601]),
+        pytest.raises(RuntimeError, match="Timed out waiting"),
+    ):
+        browser.wait_for_authenticated_feed()

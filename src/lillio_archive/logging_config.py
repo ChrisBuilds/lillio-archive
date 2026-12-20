@@ -2,9 +2,13 @@ import logging
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 LOGGER_NAME = "lillio_archive"
 URL_QUERY_PATTERN = re.compile(r"(https?://[^\s?]+)\?[^\s]+")
+HEADER = re.compile(
+    r"""(?i)\b(authorization|(?:set-)?cookie|password|token|x-amz-signature)["']*\s*[:=][^\r\n]*"""
+)
 SECRET_PATTERN = re.compile(
     r"(?i)(authorization|cookie|password|token|x-amz-signature)"
     r"([\"'=:\s]+)([^\s,;]+)"
@@ -17,6 +21,7 @@ _package_logger.propagate = False
 
 def redact(message: str) -> str:
     message = URL_QUERY_PATTERN.sub(r"\1?[REDACTED]", message)
+    message = HEADER.sub(r"\1: [REDACTED]", message)
     return SECRET_PATTERN.sub(r"\1\2[REDACTED]", message)
 
 
@@ -66,3 +71,14 @@ def get_logger(name: str) -> logging.Logger:
     if name == LOGGER_NAME or name.startswith(f"{LOGGER_NAME}."):
         return logging.getLogger(name)
     return logging.getLogger(f"{LOGGER_NAME}.{name}")
+
+
+def sanitize(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: ("[REDACTED]" if HEADER.match(f"{k}:") else sanitize(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [sanitize(v) for v in value]
+    return redact(value) if isinstance(value, str) else value

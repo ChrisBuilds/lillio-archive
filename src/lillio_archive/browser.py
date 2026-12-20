@@ -11,7 +11,8 @@ from urllib.parse import urlparse
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
 from .config import Config
-from .logging_config import get_logger
+from .logging_config import get_logger, sanitize
+from .storage import write_text
 
 logger = get_logger(__name__)
 
@@ -240,8 +241,15 @@ class LillioBrowser:
         logger.debug("Parent-app reminder is not visible")
         return False
 
+    def _is_login_page(self) -> bool:
+        return (
+            "/login" in urlparse(self.page.url).path.lower()
+            or bool(re.search(r"\b(log\s*in|sign\s*in)\b", self.page.title(), re.I))
+            or self.page.locator('input[type="password"]').first.is_visible()
+        )
+
     def wait_for_authenticated_feed(self) -> None:
-        if "/login" in self.page.url:
+        if self._is_login_page():
             if self.config.headless:
                 raise RuntimeError("authentication_required")
             logger.info(
@@ -249,11 +257,18 @@ class LillioBrowser:
             )
             print(
                 "\nSign in to Lillio and navigate to the activity/feed page in "
-                "the browser window."
+                "the browser window. Waiting up to 10 minutes; the run will "
+                "resume automatically when the feed appears.",
+                flush=True,
             )
-            input("Press Enter here when the feed is visible...")
-            if "/login" in self.page.url:
-                raise RuntimeError("The browser is still on the login page.")
+            deadline = time.monotonic() + 600
+            while True:
+                self.dismiss_app_reminder()
+                if self.page.locator(".activity-modal").count():
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Timed out waiting for interactive sign-in.")
+                self.page.wait_for_timeout(500)
         self.dismiss_app_reminder()
         self.page.locator(".activity-modal").first.wait_for(
             state="attached", timeout=15_000
@@ -281,6 +296,7 @@ class LillioBrowser:
         *,
         archived_source_keys: set[str] | None = None,
     ) -> int:
+        self.truncated = False
         actions = 0
         control = self.page.locator(".more-images-btn")
         stop_keys = archived_source_keys or set()
@@ -344,9 +360,12 @@ class LillioBrowser:
                     "stopping before older pages",
                     len(new_keys),
                 )
-                break
+                return actions
 
-        if actions == self.config.max_expand_actions and control.is_visible():
+        self.truncated = (
+            actions == self.config.max_expand_actions and control.is_visible()
+        )
+        if self.truncated:
             logger.warning(
                 "Stopped at the configured pagination limit; older media may remain"
             )
@@ -363,7 +382,13 @@ class LillioBrowser:
                   'aria-label', 'data-testid', 'href', 'role', 'type'
                 ]) {
                   const value = el.getAttribute(name);
-                  if (value) result[name] = value;
+                  if (name === 'href' && value) {
+                    try {
+                      const url = new URL(value, location.href);
+                      if (['http:', 'https:'].includes(url.protocol))
+                        result[name] = url.origin + url.pathname;
+                    } catch (_) { continue; }
+                  } else if (value) result[name] = value;
                 }
                 return result;
               };
@@ -398,7 +423,7 @@ class LillioBrowser:
         self.config.artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config.artifact_dir.chmod(0o700)
         path = self.config.artifact_dir / "inspection.json"
-        path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        write_text(path, json.dumps(sanitize(report), indent=2, sort_keys=True) + "\n")
         path.chmod(0o600)
         logger.info("Wrote redacted inspection report: %s", path)
         return path
