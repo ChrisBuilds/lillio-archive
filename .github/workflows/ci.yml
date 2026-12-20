@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # The locked Playwright release supports Chromium on Ubuntu 24.04.
+        os: [ubuntu-24.04, macos-latest]
         python-version: ["3.11", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
