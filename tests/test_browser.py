@@ -160,3 +160,47 @@ def test_visible_sign_in_timeout_is_bounded() -> None:
         pytest.raises(RuntimeError, match="Timed out waiting"),
     ):
         browser.wait_for_authenticated_feed()
+
+
+def test_synthetic_chromium_feed(tmp_path):
+    import os
+
+    import pytest
+    from playwright.sync_api import sync_playwright
+
+    if os.getenv("LILLIO_TEST_BROWSER") != "1":
+        pytest.skip("Optional Chromium integration")
+    browser = LillioBrowser(
+        Config(profile_dir=tmp_path / "profile", base_url="https://example.test/")
+    )
+    with sync_playwright() as pw:
+        chromium = pw.chromium.launch()
+        try:
+            browser.page = chromium.new_page(offline=True)
+            browser.page.set_content("""
+              <div class="activity-modal" id="activity-1-modal" data-type="image"></div>
+              <button class="more-images-btn">Load more</button>
+              <script>
+                document.querySelector('button').onclick=function(){
+                  const row=document.querySelector('div').cloneNode(true);
+                  row.id='activity-2-modal'; row.dataset.type='video';
+                  document.body.append(row); this.hidden=true;
+                }
+              </script>""")
+            browser._record_journal_payload(
+                {
+                    "intervals": {
+                        "month": [
+                            {"activity": {"id": i, "list_date": "2025-05-01"}}
+                            for i in [1, 2]
+                        ]
+                    }
+                }
+            )
+            assert browser.expand_feed(archived_source_keys={"1:image"}) == 0
+            assert browser.expand_feed() == 1
+            items = browser.discover_media()
+            assert [i.source_key for i in items] == ["1:image", "2:video"]
+            assert all(i.activity_date_source == "journal_api" for i in items)
+        finally:
+            chromium.close()

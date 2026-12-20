@@ -67,7 +67,7 @@ Commands below use `uv run`. In an activated environment, omit `uv run`.
 
 ## First Run
 
-Inspect the authenticated site without downloading media:
+Inspect the first authenticated feed page without expanding history or downloading media:
 
 ```bash
 uv run lillio-archive inspect
@@ -124,6 +124,77 @@ uv run lillio-archive download --dry-run
 uv run lillio-archive download --full-scan
 ```
 
+## Routine synchronization
+
+```bash
+uv run lillio-archive sync
+uv run lillio-archive sync --photos
+uv run lillio-archive verify-photos
+```
+
+Choose one sync mode. Both run incremental discovery and full archive
+verification under one lock. A successful download with new media triggers
+an export. A pending export from a previous download also qualifies. An
+up-to-date archive with no pending work leaves `latest` unchanged. JSON
+reports include counts for each stage, including any recovered imports.
+
+On macOS, `sync --photos` first recovers queued or incomplete imports for
+the configured album. It checks the actual files against the export ledger,
+submits missing filenames only and audits the album after synchronization.
+Plain sync does not queue Photos imports. Use `import-photos` for an existing
+export. A sync failure returns a nonzero status. Check the report and rerun
+the same command after addressing the cause.
+
+`verify-photos` checks album membership without modifying Photos. The first
+comparison uses filenames. Later comparisons also check recorded Photos IDs
+and the associated export hashes when available. This does not read original
+bytes out of Photos. The report flags missing, unexpected, ambiguous and
+changed items, plus incomplete batches. Use a dedicated album to avoid
+unrelated items. No command removes items from Photos.
+
+## Preservation and recovery
+
+To keep the original response bytes before embedding metadata, set
+`preserve-originals = true` in local configuration or pass
+`--preserve-originals` to download or sync. This is off by default. Future
+downloads and repairs store independent originals under
+`downloads/.originals/` keyed by SHA-256. Identical originals share storage.
+Already archived files are left alone. Verification checks retained originals.
+
+Choose a mounted, independent drive with space for a full initial copy.
+Keep the backup destination outside the project. Replace the sample paths.
+
+```bash
+uv run lillio-archive backup --destination /Volumes/Backup/Lillio
+uv run lillio-archive verify-backup --destination /Volumes/Backup/Lillio
+uv run lillio-archive restore --destination /Volumes/Backup/Lillio --dry-run
+uv run lillio-archive restore --destination /Volumes/Backup/Lillio --restore-dir ~/Recovered-Lillio
+uv run lillio-archive verify --download-dir ~/Recovered-Lillio
+```
+
+Each backup publishes a timestamped index under `.lillio-backup/` after
+checking the copied objects. Snapshots share unchanged objects within the
+backup. They never hardlink to the live archive. The snapshot includes a
+consistent SQLite copy with history, tracked media, JSON sidecars and retained
+originals. Browser sessions, configuration files, reports, export directories
+and untracked files are excluded. Treat all backups as private. Keep the whole
+repository together, including older objects referenced by newer snapshots.
+
+Verification and restore default to the latest snapshot. Use `--snapshot`
+with the exact index filename printed by backup to select a version. Both
+verification and dry-run restore stage a full temporary copy, so allow enough
+temporary disk space. Restore requires a new directory with an existing
+parent. It rewrites media paths in the restored copy and refuses to overwrite
+an existing directory. Use separate profile, artifact and export paths when
+operating a restored archive independently.
+
+Backups default to plaintext. To encrypt, choose a fresh destination and add
+`--encrypt-to YOUR_GPG_KEY_FINGERPRINT` to every backup. GnuPG must be
+installed with a usable recipient and matching private key available to
+decrypt for verification. Keep a separate secure recovery copy of your key.
+File contents and the index are encrypted. Object hashes, sizes and snapshot
+times remain visible. Use trusted backup storage.
+
 ## Archive Commands
 
 ```bash
@@ -149,7 +220,9 @@ uv run lillio-archive repair-dates
 Only new or changed media is included. The relative `latest` symlink switches to a complete
 batch before the export ledger commits. Rerun `export` after a failed transfer
 or publication. Uncommitted items are eligible again. Interrupted directories
-are retained for inspection. Import only a successfully reported batch.
+are retained for inspection. Preview with `cleanup-exports`. Add `--apply`
+to remove tracked, unpublished staging directories only when their files
+match existing archive files. Unknown files and published batches are retained. Import only a successfully reported batch.
 
 ```bash
 uv run lillio-archive export
@@ -184,10 +257,11 @@ uv run lillio-archive import-photos --batch exports/media/20260101-120000-000000
 This explicitly invokes Photos, creates the configured album if needed and
 keeps duplicate checking enabled. The import ledger tracks each directory
 and album separately. A completed import is skipped on subsequent calls.
-A partial count or interrupted import requires checking Photos before using
-`--retry-import`. The count is what Photos returned for that attempt. Skipped
-duplicates may cause a partial count. Older manual imports have no ledger
-entry. Export and download never start Photos automatically.
+After a partial import, check the album and repeat the command with
+`--retry-import`. The report distinguishes files submitted, items returned by
+Photos and total confirmed album members for the batch. An export must still
+match its recorded filenames and hashes. Legacy batches require matching
+export ledger entries. Export and download never start Photos automatically.
 
 ## Configuration
 
@@ -238,3 +312,16 @@ uv run lillio-archive inspect --no-log-file
 The project does not bypass login, access controls, CAPTCHAs, or rate limits.
 Review reports before sharing them because post titles and local filenames may
 still be personally meaningful.
+
+## Continuous integration and releases
+
+CI runs the synthetic suite on Linux and macOS with Python 3.11 and 3.14.
+Set `LILLIO_TEST_BROWSER=1` after installing Playwright Chromium to run the
+offline browser test locally. The encryption test uses a disposable GnuPG home
+when GnuPG is installed. CI uploads coverage XML per environment. CodeQL and
+the locked dependency audit run on pull requests, main pushes and weekly.
+Dependabot checks uv and Actions dependencies weekly.
+
+A pushed version tag matching the package version (for example `v0.1.0`)
+publishes a GitHub release with a wheel, source archive and SHA-256 checksums
+after the CI matrix succeeds. Ordinary pushes do not publish releases.

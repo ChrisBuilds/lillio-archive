@@ -25,6 +25,8 @@ FORBIDDEN_SUFFIXES = {
 }
 PRIVATE_PARTS = {
     ".lillio-profile",
+    ".lillio-backup",
+    ".originals",
     "artifacts",
     "downloads",
     "exports",

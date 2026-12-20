@@ -301,6 +301,7 @@ def _write_media(
     candidate: MediaCandidate,
     config: Config,
     result: RunResult,
+    manifest: Manifest,
 ) -> tuple[Path, int, str]:
     body = response.body()
     result.transferred_bytes += len(body)
@@ -357,6 +358,26 @@ def _write_media(
             not embedded or not body.endswith(b"\xff\xd9")
         ):
             raise ValueError("Invalid JPEG or missing metadata")
+        if config.preserve_originals:
+            from tempfile import NamedTemporaryFile
+
+            folder = config.download_dir / ".originals"
+            if folder.is_symlink():
+                raise ValueError("Unexpected originals symlink")
+            folder.mkdir(mode=0o700, exist_ok=True)
+            original = folder / raw_digest
+            if original.exists():
+                if original.is_symlink() or sha256_file(original) != raw_digest:
+                    raise ValueError("Stored original is corrupt")
+            else:
+                with NamedTemporaryFile(dir=folder, delete=False) as f:
+                    f.write(body)
+                Path(f.name).replace(original)
+            manifest.connection.execute(
+                "INSERT OR IGNORE INTO originals VALUES (?,?)",
+                (candidate.source_key, raw_digest),
+            )
+            manifest.connection.commit()
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -513,7 +534,7 @@ def download_discovered(
                     )
                     try:
                         path, size, digest = _write_media(
-                            response, candidate, config, result
+                            response, candidate, config, result, manifest
                         )
                     finally:
                         _dispose(response)
@@ -540,6 +561,8 @@ def download_discovered(
                         path.unlink(missing_ok=True)
                         path.with_name(f"{path.name}.json").unlink(missing_ok=True)
                     else:
+                        if not row:
+                            manifest.set_state("needs_export", "1")
                         manifest.add(
                             MediaRecord(
                                 source_key=candidate.source_key,

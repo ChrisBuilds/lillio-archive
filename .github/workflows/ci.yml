@@ -26,16 +26,40 @@ jobs:
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: true
+      - name: Ensure video tests run
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            if [[ "$RUNNER_OS" == "macOS" ]]; then
+              brew install ffmpeg
+            else
+              sudo apt-get update && sudo apt-get install -y ffmpeg
+            fi
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Install dependencies
-        run: uv sync --extra test
+        run: uv sync --locked --extra test
       - name: Check formatting
         run: uv run ruff format --check src tests scripts
       - name: Lint
         run: uv run ruff check src tests scripts
       - name: Type check
         run: uv run pyright
-      - name: Run tests
-        run: uv run pytest -q
+      - name: Install synthetic browser test runtime
+        run: uv run playwright install chromium
+      - name: Run tests and measure coverage
+        env:
+          LILLIO_TEST_BROWSER: "1"
+        run: |
+          uv run --extra test --with coverage coverage run --branch --source=lillio_archive -m pytest -q
+          uv run --extra test --with coverage coverage report -m
+          uv run --extra test --with coverage coverage xml
+      - name: Upload coverage
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: coverage-${{ matrix.os }}-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: error
       - name: Compile sources
         run: uv run python -m compileall -q src tests scripts
       - name: Check public tree
@@ -44,3 +68,25 @@ jobs:
         run: uv run lillio-archive --help
       - name: Build distributions
         run: uv build
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+      - name: Check version and build release files
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(uv version --short)"
+          uv build
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS
+      - name: Publish tagged GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*.whl dist/*.tar.gz dist/SHA256SUMS

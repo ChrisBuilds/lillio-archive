@@ -8,7 +8,13 @@ from lillio_archive.repair import repair_future_archive_dates
 
 def test_repair_future_archive_dates_moves_files_and_updates_manifest(
     tmp_path,
+    monkeypatch,
 ) -> None:
+    import hashlib
+
+    monkeypatch.setattr(
+        "lillio_archive.repair.embed_video_metadata", lambda *a, **kw: True
+    )
     downloads = tmp_path / "downloads"
     old_dir = downloads / "2026-06-23"
     old_dir.mkdir(parents=True)
@@ -48,10 +54,10 @@ def test_repair_future_archive_dates_moves_files_and_updates_manifest(
         INSERT INTO media VALUES (
             '123:video', 'https://example.test/123.video', '2026-06-23',
             'dom_inference', 'video/quicktime', 'Title', 'Description',
-            ?, 'old-hash', 5
+            ?, ?, 5
         )
         """,
-        (str(media),),
+        (str(media), hashlib.sha256(media.read_bytes()).hexdigest()),
     )
     connection.commit()
     connection.close()

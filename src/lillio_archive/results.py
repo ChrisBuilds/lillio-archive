@@ -42,7 +42,12 @@ class RunResult:
 
     @property
     def failed(self) -> bool:
-        return any(item.status in {"failed", "corrupt"} for item in self.items)
+        errors = {"failed", "corrupt"}
+        if self.command == "verify-photos":
+            errors.update(
+                {"missing", "duplicate", "unexpected", "incomplete", "changed"}
+            )
+        return any(item.status in errors for item in self.items)
 
     def finish(self) -> None:
         self.finished_at = datetime.now(UTC).isoformat()

@@ -14,6 +14,7 @@ class Config:
     export_dir: Path = Path("exports/media")
     browser_mode: str = "auto"
     max_expand_actions: int = 500
+    preserve_originals: bool = False
     photos_album: str = ""
     retry_count: int = 3
     retry_delay: float = 1.0
@@ -41,6 +42,10 @@ FLOAT_FIELDS = {"retry_delay"}
 
 
 def _coerce(name: str, value: Any, *, base_dir: Path) -> Any:
+    if name == "preserve_originals":
+        if str(value).lower() not in ("true", "false", "1", "0"):
+            raise ValueError("Invalid preserve-originals")
+        return str(value).lower() in ("true", "1")
     if name in PATH_FIELDS:
         path = Path(value).expanduser()
         if not path.is_absolute():

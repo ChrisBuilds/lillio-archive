@@ -10,19 +10,22 @@ from typing import TypeVar
 from . import __version__
 from .archive import (
     archive_report,
+    cleanup_exports,
     export_archive,
     reconcile_archive,
     verify_archive,
 )
+from .backup import backup_command
 from .browser import LillioBrowser
 from .config import Config, load_config
 from .downloader import download_discovered, valid_archive_source_keys
 from .logging_config import configure_logging
 from .manifest import Manifest
-from .photos import import_photos
+from .photos import import_photos, verify_photos
 from .repair import repair_future_archive_dates
 from .results import RunResult
 from .storage import archive_lock
+from .sync import sync_archive
 
 T = TypeVar("T")
 
@@ -49,9 +52,23 @@ def parser() -> argparse.ArgumentParser:
             "report",
             "repair-dates",
             "import-photos",
+            "verify-photos",
+            "sync",
+            "backup",
+            "verify-backup",
+            "restore",
+            "cleanup-exports",
         ),
     )
     result.add_argument("--config", type=Path, default=Path("lillio-archive.toml"))
+    result.add_argument("--destination", type=Path)
+    result.add_argument("--restore-dir", type=Path)
+    result.add_argument("--snapshot")
+    result.add_argument("--encrypt-to")
+    result.add_argument(
+        "--preserve-originals", action=argparse.BooleanOptionalAction, default=None
+    )
+    result.add_argument("--photos", action="store_true")
     result.add_argument("--photos-album")
     result.add_argument("--batch", type=Path)
     result.add_argument("--retry-import", action="store_true")
@@ -95,6 +112,7 @@ def _with_browser(
     operation: Callable[[LillioBrowser], T],
     *,
     archived_source_keys: set[str] | None = None,
+    expand: bool = True,
 ) -> T:
     initial = (
         replace(config, browser_mode="headless")
@@ -105,7 +123,8 @@ def _with_browser(
         with LillioBrowser(initial) as browser:
             browser.open()
             browser.wait_for_authenticated_feed()
-            browser.expand_feed(archived_source_keys=archived_source_keys)
+            if expand:
+                browser.expand_feed(archived_source_keys=archived_source_keys)
             return operation(browser)
     except RuntimeError as error:
         if str(error) != "authentication_required" or config.browser_mode != "auto":
@@ -116,7 +135,8 @@ def _with_browser(
     with LillioBrowser(replace(config, browser_mode="visible")) as browser:
         browser.open()
         browser.wait_for_authenticated_feed()
-        browser.expand_feed(archived_source_keys=archived_source_keys)
+        if expand:
+            browser.expand_feed(archived_source_keys=archived_source_keys)
         return operation(browser)
 
 
@@ -130,14 +150,53 @@ def _record_result(config: Config, result: RunResult) -> None:
             finished_at=result.finished_at or result.started_at,
             filters_json=json.dumps(result.filters, sort_keys=True),
             totals_json=json.dumps(result.counts, sort_keys=True),
-            bytes_count=sum(item.bytes for item in result.items),
+            bytes_count=result.transferred_bytes
+            if result.command == "sync"
+            else sum(item.bytes for item in result.items),
             status="failed" if result.failed else "success",
         )
 
 
+def _download(args: argparse.Namespace, config: Config) -> RunResult:
+    started = datetime.now(UTC).isoformat()
+    archived_source_keys = (
+        None
+        if args.full_scan or args.since or args.until
+        else valid_archive_source_keys(config, dry_run=args.dry_run)
+    )
+    if not args.dry_run:
+        with Manifest(config.manifest_path) as manifest:
+            if manifest.state("scan"):
+                manifest.set_state("recovering", started)
+            manifest.set_state("scan", started)
+            manifest.connection.commit()
+    return _with_browser(
+        config,
+        lambda browser: download_discovered(
+            browser,
+            config,
+            since=args.since,
+            until=args.until,
+            new_only=args.new,
+            dry_run=args.dry_run,
+            full_scan=args.full_scan,
+            started_at=started,
+        ),
+        archived_source_keys=archived_source_keys,
+    )
+
+
 def run(args: argparse.Namespace, config: Config) -> int:
-    if args.dry_run and args.command != "download":
-        raise ValueError("--dry-run is only valid for download")
+    if args.photos and args.command != "sync":
+        raise ValueError("--photos requires sync")
+    if args.encrypt_to is not None and args.command != "backup":
+        raise ValueError("--encrypt-to requires backup")
+    if args.dry_run and args.command not in {"download", "restore"}:
+        raise ValueError("--dry-run is only valid for download or restore")
+    if args.command in {"backup", "verify-backup", "restore"}:
+        if not args.destination:
+            raise ValueError("Specify --destination backup repository")
+        return backup_command(config, args)
     with archive_lock(config.download_dir):
         return _run_locked(args, config)
 
@@ -151,7 +210,11 @@ def _run_locked(args: argparse.Namespace, config: Config) -> int:
         repaired = repair_future_archive_dates(config)
         result = RunResult(command="repair-dates")
         result.add(source_key="archive", status="repaired", message=str(repaired))
-    if args.command == "import-photos":
+    if args.command == "verify-photos":
+        result = verify_photos(config)
+    elif args.command == "cleanup-exports":
+        result = cleanup_exports(config, apply=args.apply)
+    elif args.command == "import-photos":
         result = import_photos(config, args.batch, retry=args.retry_import)
     elif args.command == "verify":
         result = verify_archive(config)
@@ -175,33 +238,12 @@ def _run_locked(args: argparse.Namespace, config: Config) -> int:
             )
             return inspection
 
-        result = _with_browser(config, inspect)
+        result = _with_browser(config, inspect, expand=False)
     elif args.command == "download":
-        started = datetime.now(UTC).isoformat()
-        archived_source_keys = (
-            None
-            if args.full_scan or args.since or args.until
-            else valid_archive_source_keys(config, dry_run=args.dry_run)
-        )
-        if not args.dry_run:
-            with Manifest(config.manifest_path) as manifest:
-                if manifest.state("scan"):
-                    manifest.set_state("recovering", started)
-                manifest.set_state("scan", started)
-                manifest.connection.commit()
-        result = _with_browser(
-            config,
-            lambda browser: download_discovered(
-                browser,
-                config,
-                since=args.since,
-                until=args.until,
-                new_only=args.new,
-                dry_run=args.dry_run,
-                full_scan=args.full_scan,
-                started_at=started,
-            ),
-            archived_source_keys=archived_source_keys,
+        result = _download(args, config)
+    elif args.command == "sync":
+        result = sync_archive(
+            config, lambda: _download(args, config), photos=args.photos
         )
     elif args.command == "reconcile":
 
@@ -214,13 +256,19 @@ def _run_locked(args: argparse.Namespace, config: Config) -> int:
 
     assert isinstance(result, RunResult)
     json_path, csv_path = result.write(config.report_dir)
-    if args.command != "download" and (args.command != "reconcile" or args.apply):
+    if args.command not in {"download", "verify-photos"} and (
+        args.command not in {"cleanup-exports", "reconcile"} or args.apply
+    ):
         _record_result(config, result)
     logger.info("Reports: %s and %s", json_path, csv_path)
     logger.info("Summary: %s", result.counts)
-    if args.command == "download":
+    if args.command in {"download", "sync"}:
         logger.info("Transferred %d bytes", result.transferred_bytes)
+    if args.command == "sync":
+        for step in result.filters["stages"]:
+            logger.info("%s: %s", step["command"], step["counts"])
     if args.command == "import-photos":
+        logger.info("Import totals: %s", result.filters)
         for item in result.items:
             if item.message:
                 logger.info("%s", item.message)
@@ -235,6 +283,7 @@ def main() -> None:
         overrides={
             "base_url": args.base_url,
             "photos_album": args.photos_album,
+            "preserve_originals": args.preserve_originals,
             "profile_dir": args.profile_dir,
             "download_dir": args.download_dir,
             "artifact_dir": args.artifact_dir,

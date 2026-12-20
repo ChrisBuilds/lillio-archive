@@ -96,3 +96,22 @@ def test_manifest_migrates_photos_export_ledger(tmp_path) -> None:
             ).fetchone()
             is None
         )
+
+
+def test_populated_legacy_fixture_is_repeatable(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    db = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript(
+            (Path(__file__).parent / "fixtures/legacy.sql").read_text()
+        )
+    for _ in range(2):
+        with Manifest(db) as manifest:
+            media = manifest.get("11:image")
+            exported = manifest.get_export("11:image")
+            assert media and media["caption"] == "Sample"
+            assert exported and exported["sha256"] == media["sha256"]
+            assert manifest.integrity_check() == "ok"

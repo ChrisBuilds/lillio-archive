@@ -61,6 +61,19 @@ def verify_archive(config: Config, *, force: bool = True) -> RunResult:
     result = RunResult(command="verify")
     referenced: set[Path] = set()
     with Manifest(config.manifest_path) as manifest:
+        for key, digest in manifest.connection.execute("SELECT * FROM originals"):
+            original = config.download_dir / ".originals" / digest
+            referenced.add(original.resolve())
+            if (
+                not original.is_file()
+                or original.is_symlink()
+                or sha256_file(original) != digest
+            ):
+                result.add(
+                    source_key=key,
+                    status="corrupt",
+                    message="Original missing or damaged",
+                )
         integrity = manifest.integrity_check()
         if integrity != "ok":
             result.add(source_key="manifest", status="corrupt", message=integrity)
@@ -342,6 +355,7 @@ def export_archive(
     *,
     link_mode: str = "auto",
     include_sidecars: bool = False,
+    queue_photos: bool = False,
 ) -> RunResult:
     if link_mode not in {"auto", "hardlink", "copy"}:
         raise ValueError("link_mode must be auto, hardlink, or copy")
@@ -451,6 +465,10 @@ def export_archive(
                             sidecar_path(source), sidecar_path(staged), link_mode
                         )
                     target = batch_dir / staged.name
+                    db.execute(
+                        "INSERT INTO batch_items VALUES (?,?,?,?,?)",
+                        (str(root), batch_name, target.name, key, row["sha256"]),
+                    )
                     status = "exported"
                     manifest.record_export(
                         source_key=key,
@@ -479,6 +497,12 @@ def export_archive(
                         _metadata_limitations(source),
                     ]
                 )
+        manifest.set_state("needs_export", None)
+        if queue_photos and result.counts.get("exported"):
+            db.execute(
+                "INSERT INTO imports VALUES (?,?,?,'queued',NULL)",
+                (str(root.resolve()), batch_name, config.photos_album),
+            )
         staging.rename(batch_dir)
         temporary = root / f".latest-{batch_name}"
         temporary.symlink_to(batch_name, target_is_directory=True)
@@ -508,4 +532,53 @@ def archive_report(config: Config) -> RunResult:
                 message=row["failure_details"],
             )
     result.finish()
+    return result
+
+
+def cleanup_exports(config: Config, *, apply: bool = False) -> RunResult:
+    """Only discard tracked, unpublished staging directories with intact sources."""
+    import re
+
+    result = RunResult("cleanup-exports", filters={"apply": apply})
+    root = config.export_dir
+    with Manifest(config.manifest_path, snapshot=not apply) as manifest:
+        db = manifest.connection
+        sources = {
+            Path(row["filename"]).name: Path(row["filename"]) for row in manifest.all()
+        }
+        sources.update(
+            {sidecar_path(p).name: sidecar_path(p) for p in list(sources.values())}
+        )
+        for (name,) in db.execute(
+            "SELECT batch FROM batches WHERE root=? "
+            "AND state IN ('building','interrupted')",
+            (str(root),),
+        ).fetchall():
+            if not re.fullmatch(r"\d{8}-\d{6}-\d{6}Z(?:-\d+)?", name):
+                continue
+            folder = root / (".building-" + name)
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            if (root / "latest").resolve() == folder.resolve():
+                continue
+            if any(
+                p.is_symlink()
+                or not p.is_file()
+                or p.name not in sources
+                or not sources[p.name].is_file()
+                or sha256_file(p) != sha256_file(sources[p.name])
+                for p in folder.iterdir()
+            ):
+                result.add(
+                    source_key=name, status="failed", message="Unmatched files retained"
+                )
+                continue
+            if apply:
+                shutil.rmtree(folder)
+                db.execute(
+                    "UPDATE batches SET state='cleaned' WHERE root=? AND batch=?",
+                    (str(root), name),
+                )
+                db.commit()
+            result.add(source_key=name, status="cleaned" if apply else "planned")
     return result

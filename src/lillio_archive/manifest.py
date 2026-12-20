@@ -118,6 +118,11 @@ class Manifest:
             """
         )
         for schema in (
+            "originals(source_key TEXT,digest TEXT,PRIMARY KEY(source_key,digest))",
+            "batch_items(root TEXT,batch TEXT,name TEXT,source_key TEXT,digest TEXT,"
+            "PRIMARY KEY(root,batch,name))",
+            "album_items(root TEXT,batch TEXT,album TEXT,name TEXT,photo_id TEXT,"
+            "PRIMARY KEY(root,batch,album,name))",
             "pending(source_key TEXT PRIMARY KEY)",
             "state(name TEXT PRIMARY KEY,value TEXT)",
             "aliases(source_key TEXT PRIMARY KEY,sha256 TEXT, fingerprint TEXT)",

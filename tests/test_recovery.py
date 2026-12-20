@@ -226,6 +226,11 @@ def test_lock_and_atomic_write(tmp_path):
 
 def test_photos_counts_and_idempotence(cfg, archive, monkeypatch):
     batch = cfg.export_dir / export_archive(cfg).filters["batch"]
+    present = {archive.name: ["one"]}
+    monkeypatch.setattr(
+        "lillio_archive.photos.inventory",
+        Mock(side_effect=[{}, {}, {}, {}, present, present]),
+    )
     runner = Mock(
         side_effect=[SimpleNamespace(stdout="0"), SimpleNamespace(stdout="1")]
     )
@@ -323,3 +328,243 @@ def test_inspection_sanitizes_nested_attributes(cfg):
     }
     path = LillioBrowser(cfg).write_inspection(report)
     assert "hidden" not in path.read_text()
+
+
+def test_partial_album_retry_only_sends_missing(cfg, monkeypatch):
+    from lillio_archive.photos import verify_photos
+
+    items = [candidate(activity_id=str(i), title=f"test{i}") for i in range(3)]
+    download_discovered(feed(*items), cfg)
+    folder = cfg.export_dir / export_archive(cfg).filters["batch"]
+    paths = sorted(folder.iterdir())
+    complete = {p.name: [str(i)] for i, p in enumerate(paths)}
+    partial = dict(list(complete.items())[:2])
+    mock = Mock(side_effect=[{}, partial, partial, complete, complete])
+    monkeypatch.setattr("lillio_archive.photos.inventory", mock)
+    runner = Mock(
+        side_effect=[SimpleNamespace(stdout="2"), SimpleNamespace(stdout="1")]
+    )
+    monkeypatch.setattr("lillio_archive.photos.subprocess.run", runner)
+    assert import_photos(cfg, folder).failed
+    result = import_photos(cfg, folder, retry=True)
+    assert not result.failed and result.filters["confirmed"] == 3
+    assert runner.call_args.args[0][3:] == [str(paths[2])]
+    assert verify_photos(cfg).counts == {"matched": 3}
+
+
+def test_tampered_export_never_reaches_photos(cfg, archive, monkeypatch):
+    folder = cfg.export_dir / export_archive(cfg, link_mode="copy").filters["batch"]
+    (folder / archive.name).write_bytes(b"altered")
+    mock = Mock()
+    monkeypatch.setattr("lillio_archive.photos.inventory", mock)
+    with pytest.raises(ValueError, match="ledger"):
+        import_photos(cfg, folder)
+    mock.assert_not_called()
+
+
+def test_cleanup_only_known_staging(cfg, archive, monkeypatch):
+    from lillio_archive.archive import cleanup_exports
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "lillio_archive.archive._transfer_file", Mock(side_effect=OSError)
+        )
+        with pytest.raises(OSError):
+            export_archive(cfg)
+    stage = next(cfg.export_dir.glob(".building-*"))
+    (stage / "unknown").write_text("unrelated")
+    assert cleanup_exports(cfg, apply=True).failed
+    (stage / "unknown").unlink()
+    assert cleanup_exports(cfg).counts == {"planned": 1}
+    assert stage.exists()
+    assert cleanup_exports(cfg, apply=True).counts == {"cleaned": 1}
+    assert archive.exists() and not stage.exists()
+
+
+def test_date_repair_rolls_back(cfg, archive, monkeypatch):
+    from lillio_archive.repair import repair_future_archive_dates
+
+    before = archive.read_bytes()
+    monkeypatch.setattr(Manifest, "update", Mock(side_effect=OSError))
+    with pytest.raises(OSError):
+        repair_future_archive_dates(cfg, today=date(2025, 1, 1))
+    monkeypatch.undo()
+    assert archive.read_bytes() == before and not verify_archive(cfg).failed
+
+
+def test_sync_resumes_unpublished_and_noop(cfg, archive):
+    from lillio_archive.sync import sync_archive
+
+    def download():
+        return download_discovered(feed(candidate()), cfg)
+
+    assert sync_archive(cfg, download).counts["exported"] == 1
+    first = (cfg.export_dir / "latest").resolve()
+    assert sync_archive(cfg, download).counts == {"skipped": 1, "verified": 1}
+    assert first == (cfg.export_dir / "latest").resolve()
+
+
+def test_sync_photos_recovers_after_failure(cfg, monkeypatch):
+    from lillio_archive.sync import sync_archive
+
+    def download():
+        return download_discovered(feed(candidate()), cfg)
+
+    monkeypatch.setattr("lillio_archive.photos.inventory", Mock(side_effect=OSError))
+    assert sync_archive(cfg, download, photos=True).failed
+    path = next((cfg.export_dir / "latest").iterdir())
+    monkeypatch.setattr(
+        "lillio_archive.photos.inventory", lambda album: {path.name: ["id"]}
+    )
+    result = sync_archive(cfg, download, photos=True)
+    assert not result.failed and result.counts["matched"] == 1
+    assert result.filters["stages"][0]["command"] == "import-photos"
+
+
+def test_incremental_backup_and_isolated_restore(cfg, tmp_path):
+    from dataclasses import replace
+
+    from lillio_archive.backup import create_backup, restore_backup
+
+    cfg = replace(cfg, preserve_originals=True)
+    repo = tmp_path / "backup"
+    path = Path(str(download_discovered(feed(candidate()), cfg).items[0].filename))
+    original = next((cfg.download_dir / ".originals").iterdir())
+    assert original.read_bytes() == MINIMAL_JPEG != path.read_bytes()
+    first = create_backup(cfg, repo)
+    blobs = set((repo / "objects").iterdir())
+    assert all(not p.samefile(path) for p in blobs)
+    second = create_backup(cfg, repo)
+    assert first != second and set((repo / "objects").iterdir()) == blobs
+    assert restore_backup(repo) == 4
+    dest = tmp_path / "restored"
+    restore_backup(repo, first, dest)
+    restored = replace(cfg, download_dir=dest)
+    assert verify_archive(restored).counts == {"verified": 1}
+    with pytest.raises(ValueError):
+        restore_backup(repo, first, cfg.download_dir)
+    original.write_bytes(b"damaged")
+    assert verify_archive(cfg).failed and not verify_archive(restored).failed
+    with pytest.raises(ValueError):
+        create_backup(cfg, repo)
+    next(iter(blobs)).write_bytes(b"broken")
+    with pytest.raises(ValueError, match="checksum"):
+        restore_backup(repo, first, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_backup_cli_dry_run(cfg, archive, tmp_path):
+    from lillio_archive.cli import parser, run
+
+    args = ["--destination", str(tmp_path / "backup")]
+    before = cfg.manifest_path.read_bytes()
+    for command in (["backup"], ["verify-backup"], ["restore", "--dry-run"]):
+        assert run(parser().parse_args(command + args), cfg) == 0
+    assert cfg.manifest_path.read_bytes() == before
+
+
+def test_gpg_snapshot(cfg, archive, tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    from tempfile import TemporaryDirectory
+
+    from lillio_archive.backup import create_backup, restore_backup
+
+    if not shutil.which("gpg"):
+        pytest.skip("GPG unavailable")
+    with TemporaryDirectory(dir="/tmp") as home:
+        monkeypatch.setenv("GNUPGHOME", home)
+        recipient = "test@example.test"
+        subprocess.run(
+            [
+                "gpg",
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-gen-key",
+                recipient,
+                "rsa2048",
+                "encr",
+                "1d",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        repo = tmp_path / "encrypted"
+        name = create_backup(cfg, repo, recipient)
+        assert (
+            name.endswith(".gpg")
+            and archive.name.encode() not in (repo / name).read_bytes()
+        )
+        assert restore_backup(repo, name, tmp_path / "restored") == 3
+        with pytest.raises(ValueError):
+            create_backup(cfg, repo)
+
+
+def test_album_audit_discrepancies(cfg, archive, monkeypatch):
+    from lillio_archive.photos import verify_photos
+
+    folder = cfg.export_dir / export_archive(cfg).filters["batch"]
+    responses = [
+        {archive.name: ["one"]},
+        {archive.name: ["other"]},
+        {archive.name: ["one", "two"]},
+        {"other.jpg": ["three"]},
+    ]
+    monkeypatch.setattr("lillio_archive.photos.inventory", Mock(side_effect=responses))
+    assert import_photos(cfg, folder).counts == {"skipped": 1}
+    assert verify_photos(cfg).counts == {"changed": 1}
+    assert verify_photos(cfg).counts == {"duplicate": 1}
+    result = verify_photos(cfg)
+    assert result.failed and result.counts == {"missing": 1, "unexpected": 1}
+
+
+def test_inspect_skips_expansion(cfg, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from lillio_archive.cli import parser, run
+
+    browser = MagicMock()
+    browser.write_inspection.return_value = cfg.artifact_dir / "sample.json"
+    factory = MagicMock()
+    factory.return_value.__enter__.return_value = browser
+    monkeypatch.setattr("lillio_archive.cli.LillioBrowser", factory)
+    assert run(parser().parse_args(["inspect"]), cfg) == 0
+    browser.expand_feed.assert_not_called()
+
+
+def test_backup_switches_and_sensitive_boundaries(cfg, archive, tmp_path):
+    from lillio_archive.cli import parser, run
+
+    with pytest.raises(ValueError, match="outside"):
+        run(
+            parser().parse_args(["backup", "--destination", str(cfg.download_dir)]), cfg
+        )
+    with pytest.raises(ValueError, match="recipient"):
+        run(
+            parser().parse_args(
+                ["backup", "--destination", str(tmp_path), "--encrypt-to", ""]
+            ),
+            cfg,
+        )
+    assert archive.exists()
+
+
+def test_changed_snapshot_preserves_first_version(cfg, archive, tmp_path):
+    from lillio_archive.backup import create_backup, restore_backup
+
+    repo = tmp_path / "copies"
+    first = create_backup(cfg, repo)
+    before = archive.read_bytes()
+    assert reconcile_archive(cfg, [candidate(title="New")], apply=True).counts == {
+        "reconciled": 1
+    }
+    second = create_backup(cfg, repo)
+    dest = tmp_path / "old"
+    restore_backup(repo, first, dest)
+    assert (dest / archive.relative_to(cfg.download_dir)).read_bytes() == before
+    new = tmp_path / "new"
+    restore_backup(repo, second, new)
+    assert next(new.rglob("*.jpg")).read_bytes() != before
