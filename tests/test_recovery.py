@@ -568,3 +568,60 @@ def test_changed_snapshot_preserves_first_version(cfg, archive, tmp_path):
     new = tmp_path / "new"
     restore_backup(repo, second, new)
     assert next(new.rglob("*.jpg")).read_bytes() != before
+
+
+def test_historical_photos_baseline(cfg, archive, monkeypatch):
+    from lillio_archive import photos
+
+    members = {archive.name: ["first"]}
+    monkeypatch.setattr(photos, "inventory", lambda album: members)
+
+    def export(args, **kwargs):
+        assert args[3:] == ["first"]
+        (Path(args[2]) / archive.name).write_bytes(archive.read_bytes())
+
+    runner = Mock(side_effect=export)
+    monkeypatch.setattr(photos.subprocess, "run", runner)
+    assert photos.reconcile_photos(cfg).counts == {"planned": 1}
+    with Manifest(cfg.manifest_path) as m:
+        assert not photos._history(m, cfg)
+    assert photos.reconcile_photos(cfg, apply=True).counts == {"recorded": 1}
+    assert photos.reconcile_photos(cfg, apply=True).counts == {"matched": 1}
+    assert runner.call_count == 2
+    assert not list(cfg.artifact_dir.glob("tmp*"))
+    members[archive.name] = ["replacement"]
+    assert photos.verify_photos(cfg).counts == {"changed": 1}
+    assert photos.reconcile_photos(cfg, apply=True).failed
+    with Manifest(cfg.manifest_path) as m:
+        assert photos._history(m, cfg)[archive.name][0] == "first"
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "duplicate", "changed", "failed", "race", "corrupt"]
+)
+def test_photos_baseline_rejects_uncertain_identity(cfg, archive, monkeypatch, problem):
+    from lillio_archive import photos
+
+    members = {archive.name: ["first"]}
+    if problem == "missing":
+        members.clear()
+    if problem == "duplicate":
+        members[archive.name].append("second")
+    if problem == "corrupt":
+        archive.write_bytes(b"broken")
+    monkeypatch.setattr(photos, "inventory", Mock(side_effect=[members, {}]))
+    hashes = Mock(
+        return_value={
+            archive.name: "other"
+            if problem == "changed"
+            else downloader.sha256_file(archive)
+        }
+    )
+    if problem == "failed":
+        hashes.side_effect = OSError
+    monkeypatch.setattr(photos, "original_hashes", hashes)
+    result = photos.reconcile_photos(cfg, apply=True)
+    assert result.failed
+    assert result.counts == {"failed" if problem == "race" else problem: 1}
+    with Manifest(cfg.manifest_path) as m:
+        assert not photos._history(m, cfg)

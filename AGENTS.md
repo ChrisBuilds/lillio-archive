@@ -25,6 +25,8 @@ features that bypass authentication, access controls, CAPTCHAs, or rate limits.
   run history, and export ledger.
 - `src/lillio_archive/config.py`: TOML, environment, CLI precedence, and path
   resolution.
+- `src/lillio_archive/sync.py`: coordinated download, verification, export and recovery.
+- `src/lillio_archive/photos.py`: Apple Photos import, audit and historical identity checks.
 - `src/lillio_archive/cli.py`: public commands and exit behavior.
 - `tests/`: synthetic fixtures only. Never introduce real account data.
 
@@ -78,6 +80,40 @@ paths. Configuration precedence is:
 
 Do not relocate, delete, or recreate an existing browser profile, archive,
 manifest, or export ledger unless explicitly requested.
+
+### Scheduled Apple Photos workflow
+
+For a configured macOS archive, use the built-in workflow for the entire run.
+Confirm the album matches the intended destination. Check both video tools
+and use the installed environment. For an existing uv installation:
+
+```bash
+uv run --offline --no-sync lillio-archive sync --photos
+```
+
+Use this command weekly. It recovers queued imports, runs incremental discovery,
+verifies the archive and exports only for new downloads or pending export work.
+It imports the tracked batch and audits the album even on a quiet week.
+Do not follow it with separate download, export or AppleScript import steps.
+If interrupted, inspect the report and rerun the same command after resolving
+the cause. Do not switch to plain sync, which does not queue Photos imports.
+
+Once each month, run the following sequence. Stop if the first command fails.
+
+```bash
+uv run --offline --no-sync lillio-archive sync --photos --full-scan
+uv run --offline --no-sync lillio-archive reconcile
+```
+
+The first command can download older media and import new items. The second
+audits upstream metadata without applying changes. Report drift, missing and
+new upstream items, duplicates and failures even on a zero exit status.
+Never apply either reconciliation command as part of scheduled work.
+
+Read `filters.stages` in the sync JSON in order. A recovered import can precede
+download. Report per-stage counts and `transferred_bytes`, authentication,
+report paths and unresolved issues. The combined counts mix operations.
+An exception can end a stage before its counts are recorded.
 
 ### 2. Authenticate Safely
 
@@ -221,8 +257,17 @@ can consume it:
 uv run lillio-archive export --include-sidecars
 ```
 
-Applications such as Apple Photos can be pointed at `exports/media/latest`.
-Lillio Archive does not automate imports or album management.
+For a standalone export already created outside sync, use `import-photos
+--batch <timestamped-directory>` with the exact published directory and
+configured album. Check `verify-photos` afterward. Never assume a mutable
+`latest` link identifies an unfinished import.
+
+For older imports with no recorded Photos identity, preview `reconcile-photos`.
+It temporarily exports unmodified originals under the private artifact directory
+and compares them with local files. With explicit authorization, use
+`reconcile-photos --apply` to record exact matches in the manifest, then
+`verify-photos`. Investigate mismatches without overwriting existing identities.
+This operation is separate from upstream metadata reconciliation.
 
 ## Failure Recovery
 

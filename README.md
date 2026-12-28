@@ -152,6 +152,45 @@ bytes out of Photos. The report flags missing, unexpected, ambiguous and
 changed items, plus incomplete batches. Use a dedicated album to avoid
 unrelated items. No command removes items from Photos.
 
+### Scheduled Photos runs
+
+Run `sync --photos` weekly with the configured dedicated album. For a monthly
+history check, run the following from the same project and user account.
+
+```bash
+uv run lillio-archive sync --photos --full-scan && uv run lillio-archive reconcile
+```
+
+The full scan can recover older media. The second command reads the full feed
+again to report metadata differences. Review drift and missing upstream items
+even when it exits successfully. Keep `--apply` out of scheduled tasks.
+For each sync, read the ordered `filters.stages` in its JSON report. Counts at
+the top level combine actions on the same files.
+
+### Link historical Photos imports
+
+For items imported before the Photos ledger existed, preview and then record
+verified matches once. Use the same album and export root as regular sync.
+
+```bash
+uv run lillio-archive reconcile-photos
+uv run lillio-archive reconcile-photos --apply
+uv run lillio-archive verify-photos
+```
+
+The preview uses an in-memory manifest. Both passes ask Photos for unmodified
+originals in private temporary batches of up to 50 files under the artifact
+directory. Photos may need to fetch originals from iCloud. Temporary copies
+are removed after comparison. Neither pass imports media or edits the album.
+
+For each untracked item, a unique filename and Photos ID plus matching SHA-256
+hashes for the local file, manifest and Photos original are required. The
+preview reports `planned`. Applying records confirmed IDs and digests in the
+local manifest, leaving existing identities intact. A nonzero exit can include
+successful matches alongside unresolved items. Review the private report before
+retrying. Subsequent checks of recorded items use IDs and manifest hashes
+without exporting the originals again.
+
 ## Preservation and recovery
 
 To keep the original response bytes before embedding metadata, set

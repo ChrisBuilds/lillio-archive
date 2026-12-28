@@ -43,7 +43,7 @@ class RunResult:
     @property
     def failed(self) -> bool:
         errors = {"failed", "corrupt"}
-        if self.command == "verify-photos":
+        if self.command in {"verify-photos", "reconcile-photos"}:
             errors.update(
                 {"missing", "duplicate", "unexpected", "incomplete", "changed"}
             )

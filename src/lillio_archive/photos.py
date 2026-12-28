@@ -1,5 +1,7 @@
 import subprocess
+from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import Config
 from .downloader import sha256_file
@@ -61,13 +63,21 @@ def inventory(album: str) -> dict[str, list[str]]:
 
 def _history(m: Manifest, config: Config) -> dict[str, tuple[str, str]]:
     # A filename alone cannot establish that an edited export is in Photos.
-    return {
+    scope = (str(config.export_dir.resolve()), config.photos_album)
+    history = {
+        name: (uid, digest)
+        for name, uid, digest in m.connection.execute(
+            "SELECT name,photo_id,digest FROM photo_baselines WHERE root=? AND album=?",
+            scope,
+        )
+    }
+    return history | {
         name: (uid, digest)
         for name, uid, digest in m.connection.execute(
             "SELECT name,photo_id,digest FROM album_items "
             "JOIN batch_items USING(root,batch,name) "
             "WHERE root=? AND album=? ORDER BY batch",
-            (str(config.export_dir.resolve()), config.photos_album),
+            scope,
         )
     }
 
@@ -223,4 +233,116 @@ def import_photos(
             (*key, "complete" if confirmed == len(files) else "partial", confirmed),
         )
         db.commit()
+    return result
+
+
+EXPORT_ORIGINALS = """
+on run argv
+    set dest to POSIX file (item 1 of argv) as alias
+    set selectedItems to {}
+    tell application "Photos"
+        repeat with uid in rest of argv
+            set end of selectedItems to media item id (contents of uid)
+        end repeat
+        with timeout of 600 seconds
+            export selectedItems to dest with using originals
+        end timeout
+    end tell
+end run
+"""
+
+
+def original_hashes(folder: Path, ids: list[str]) -> dict[str, str]:
+    subprocess.run(
+        ["osascript", "-", str(folder), *ids],
+        input=EXPORT_ORIGINALS,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return {
+        p.name: sha256_file(p)
+        for p in folder.iterdir()
+        if not p.is_symlink() and p.is_file()
+    }
+
+
+def reconcile_photos(config: Config, *, apply: bool = False) -> RunResult:
+    """Bind historical album IDs only after comparing unmodified originals."""
+    result = RunResult("reconcile-photos", filters={"apply": apply})
+    album = config.photos_album
+    root = str(config.export_dir.resolve())
+    members = inventory(album)
+    with Manifest(config.manifest_path, snapshot=not apply) as m:
+        known = _history(m, config)
+        rows = list(m.all())
+        names = Counter(Path(row["filename"]).name for row in rows)
+        ids = Counter(uid for values in members.values() for uid in values)
+        pending = []
+        for row in rows:
+            path = Path(row["filename"])
+            name = path.name
+            matches = members.get(name, [])
+            digest = row["sha256"]
+            if not matches:
+                status = "missing"
+            elif names[name] != 1 or len(matches) != 1 or ids[matches[0]] != 1:
+                status = "duplicate"
+            elif name in known:
+                status = "matched" if known[name] == (matches[0], digest) else "changed"
+            elif not path.is_file() or path.is_symlink() or sha256_file(path) != digest:
+                status = "corrupt"
+            else:
+                pending.append((row["source_key"], name, matches[0], digest))
+                continue
+            result.add(source_key=row["source_key"], filename=name, status=status)
+        for name in members.keys() - names.keys():
+            result.add(source_key=name, status="unexpected")
+        if not pending:
+            return result
+
+        config.artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        confirmed = []
+        for start in range(0, len(pending), 50):
+            chunk = pending[start : start + 50]
+            try:
+                with TemporaryDirectory(dir=config.artifact_dir) as folder:
+                    hashes = original_hashes(Path(folder), [item[2] for item in chunk])
+            except (OSError, subprocess.CalledProcessError):
+                result.add(
+                    source_key="photos",
+                    status="failed",
+                    message="Cannot read Photos originals. Check Photos access.",
+                )
+                return result
+            for key, name, uid, digest in chunk:
+                if hashes.get(name) == digest:
+                    confirmed.append((key, name, uid, digest))
+                else:
+                    result.add(
+                        source_key=key,
+                        filename=name,
+                        status="changed" if name in hashes else "missing",
+                    )
+        if apply and confirmed:
+            current = inventory(album)
+            if current != members:
+                result.add(
+                    source_key="photos",
+                    status="failed",
+                    message="Album changed during comparison. Retry.",
+                )
+                return result
+            m.connection.executemany(
+                "INSERT INTO photo_baselines VALUES (?,?,?,?,?)",
+                [
+                    (root, album, name, uid, digest)
+                    for _, name, uid, digest in confirmed
+                ],
+            )
+            m.connection.commit()
+        for key, name, _, _ in confirmed:
+            result.add(
+                source_key=key, filename=name, status="recorded" if apply else "planned"
+            )
     return result

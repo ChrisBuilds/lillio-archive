@@ -21,7 +21,7 @@ from .config import Config, load_config
 from .downloader import download_discovered, valid_archive_source_keys
 from .logging_config import configure_logging
 from .manifest import Manifest
-from .photos import import_photos, verify_photos
+from .photos import import_photos, reconcile_photos, verify_photos
 from .repair import repair_future_archive_dates
 from .results import RunResult
 from .storage import archive_lock
@@ -53,6 +53,7 @@ def parser() -> argparse.ArgumentParser:
             "repair-dates",
             "import-photos",
             "verify-photos",
+            "reconcile-photos",
             "sync",
             "backup",
             "verify-backup",
@@ -212,6 +213,8 @@ def _run_locked(args: argparse.Namespace, config: Config) -> int:
         result.add(source_key="archive", status="repaired", message=str(repaired))
     if args.command == "verify-photos":
         result = verify_photos(config)
+    elif args.command == "reconcile-photos":
+        result = reconcile_photos(config, apply=args.apply)
     elif args.command == "cleanup-exports":
         result = cleanup_exports(config, apply=args.apply)
     elif args.command == "import-photos":
@@ -257,7 +260,8 @@ def _run_locked(args: argparse.Namespace, config: Config) -> int:
     assert isinstance(result, RunResult)
     json_path, csv_path = result.write(config.report_dir)
     if args.command not in {"download", "verify-photos"} and (
-        args.command not in {"cleanup-exports", "reconcile"} or args.apply
+        args.command not in {"cleanup-exports", "reconcile", "reconcile-photos"}
+        or args.apply
     ):
         _record_result(config, result)
     logger.info("Reports: %s and %s", json_path, csv_path)
